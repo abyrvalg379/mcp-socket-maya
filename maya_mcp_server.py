@@ -453,9 +453,28 @@ def _h_get_screenshot(params: dict) -> dict:
     if params.get("focus"):
         # Raise Maya before grabbing — otherwise the window rect shows
         # whatever is actually on top (another DCC, the desktop).
+        # Qt's activateWindow() alone loses to Windows foreground-lock when
+        # Maya is a background process; the ALT-key trick unlocks
+        # SetForegroundWindow for our thread. Restore minimized windows
+        # WITHOUT de-maximizing them.
+        if main.isMinimized():
+            main.showMaximized() if main.isMaximized() else main.showNormal()
         main.raise_()
         main.activateWindow()
-        time.sleep(0.4)
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            user32.keybd_event(0x12, 0, 0, 0)       # ALT down
+            user32.keybd_event(0x12, 0, 2, 0)       # ALT up
+            user32.SetForegroundWindow(int(main.winId()))
+        except Exception:  # noqa: BLE001 — non-Windows or hardening: Qt-only
+            pass
+        # Restoring from minimized leaves the surface unrendered for a beat —
+        # pump the event loop and give VP2 time to repaint before the grab.
+        QtWidgets.QApplication.processEvents()
+        main.update()
+        time.sleep(1.2)
+        QtWidgets.QApplication.processEvents()
     screen = main.screen() or QtWidgets.QApplication.primaryScreen()
     full = screen.grabWindow(0)          # physical pixels of that screen
     dpr = full.devicePixelRatio() or 1.0
