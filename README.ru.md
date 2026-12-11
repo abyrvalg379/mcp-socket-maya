@@ -2,7 +2,7 @@
 
 Локальный MCP-мост для Autodesk Maya — майская ветка семейства [mcp-socket](https://github.com/abyrvalg379/mcp-socket). TCP-листенер живёт внутри Maya и говорит на том же wire-протоколе, что и Blender-мост (blender-mcp 1.6.x совместимый) — любой MCP-клиент управляет Maya через типизированные тулы.
 
-**Автор:** Maksim Kovalev · **Версия:** 0.2.0 · **Лицензия:** GPL-3.0
+**Автор:** Maksim Kovalev · **Версия:** 0.3.0 · **Лицензия:** GPL-3.0
 
 *English documentation: [README.md](README.md)*
 

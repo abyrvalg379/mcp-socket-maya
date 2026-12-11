@@ -37,22 +37,83 @@ def _bridge_port() -> int:
     return _DEFAULT_PORT
 
 
+_MAX_RESPONSE_BYTES = 32 * 1024 * 1024  # runaway guard, replies are small
+
+
+class _DocFramer:
+    """Incremental JSON document boundary scanner (same wire as the bridge).
+
+    No length prefix on the wire, so the reply boundary is found by tracking
+    bracket depth over the bytes seen so far — linear, unlike re-parsing the
+    whole buffer on every 8 KB chunk.
+    """
+
+    __slots__ = ("i", "depth", "in_string", "escaped", "started")
+
+    def __init__(self) -> None:
+        self.i = 0
+        self.depth = 0
+        self.in_string = False
+        self.escaped = False
+        self.started = False
+
+    def scan(self, buf: bytes) -> int:
+        i = self.i
+        n = len(buf)
+        while i < n:
+            c = buf[i]
+            if not self.started:
+                if c in (0x20, 0x09, 0x0D, 0x0A):
+                    i += 1
+                    continue
+                if c not in (0x7B, 0x5B):
+                    self.i = n
+                    return -2
+                self.started = True
+                self.depth = 0
+            if self.in_string:
+                if self.escaped:
+                    self.escaped = False
+                elif c == 0x5C:
+                    self.escaped = True
+                elif c == 0x22:
+                    self.in_string = False
+            elif c == 0x22:
+                self.in_string = True
+            elif c in (0x7B, 0x5B):
+                self.depth += 1
+            elif c in (0x7D, 0x5D):
+                self.depth -= 1
+                if self.depth == 0:
+                    self.i = i + 1
+                    return i + 1
+            i += 1
+        self.i = n
+        return -1
+
+
 def _bridge_call(cmd_type: str, params: dict, port: int) -> dict:
-    """One bridge command: fresh socket, JSON in, JSON out (no framing —
-    accumulate bytes until they parse whole, matching the mcp-socket wire)."""
+    """One bridge command: fresh socket, JSON in, JSON out.
+
+    The bridge has no length prefix, so the reply boundary comes from the
+    incremental bracket scanner — the buffer is never re-parsed per chunk.
+    """
     with socket.create_connection(("127.0.0.1", port), timeout=_CALL_TIMEOUT) as sock:
         sock.settimeout(_CALL_TIMEOUT)
         sock.sendall(json.dumps({"type": cmd_type, "params": params}).encode("utf-8"))
         buf = b""
+        framer = _DocFramer()
         while True:
             chunk = sock.recv(8192)
             if not chunk:
                 break
             buf += chunk
-            try:
-                return json.loads(buf.decode("utf-8"))
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                continue
+            if len(buf) > _MAX_RESPONSE_BYTES:
+                raise RuntimeError(
+                    "Bridge reply exceeds %d bytes" % _MAX_RESPONSE_BYTES)
+            end = framer.scan(buf)
+            if end > 0:
+                return json.loads(buf[:end].decode("utf-8"))
     raise RuntimeError("Bridge closed the connection before replying")
 
 
@@ -218,7 +279,7 @@ def _handle(msg: dict, port: int) -> None:
             "protocolVersion": msg.get("params", {}).get("protocolVersion",
                                                          "2025-11-25"),
             "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": "mcp-socket-maya", "version": "0.2.0"},
+            "serverInfo": {"name": "mcp-socket-maya", "version": "0.3.0"},
         })
     elif method == "notifications/initialized":
         pass

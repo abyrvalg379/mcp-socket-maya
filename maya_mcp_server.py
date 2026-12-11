@@ -60,11 +60,14 @@ Autostart chain is unchanged: userSetup.py → mcp_startup.py → start().
 
 from __future__ import annotations
 
+import ast
 import base64
 import glob
+import inspect
 import io
 import json
 import os
+import queue
 import re
 import socket
 import sys
@@ -82,21 +85,31 @@ import maya.utils as mutils
 from maya.mel import eval as mel_eval   # module-level; snippets get ``mel``
 
 _TAG = "[MCP_Socket_Maya]"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 _DEFAULT_HOST = "127.0.0.1"
 _DEFAULT_PORT = 7777
 _PORT_OFFSETS = 10          # busy port → try 7778, 7779, ... (second Maya)
 _ACCEPT_TIMEOUT = 1.0
 _RECV_CHUNK = 8192
+# Idle read timeout applies only between commands: while one is running the
+# loop just re-arms it, so a long bake/export keeps its socket.
 _CLIENT_IDLE_TIMEOUT = 60.0
 _HANDLER_WARN_SECONDS = 30.0
+
+# Replies leave through the connection's own writer thread; keep one send
+# attempt short so a stalled client cannot pin a thread for long.
+_SEND_TIMEOUT = 5.0
+# Hard cap on one request document (5 MB is far above any real snippet).
+_MAX_REQUEST_BYTES = 5 * 1024 * 1024
+# How long to wait for in-flight replies after the client half-closed.
+_DRAIN_WAIT_SECONDS = 300.0
 
 _SESSION_GAP = 10.0         # agent-session border, seconds (same as Blender)
 _CHUNK_NAME = "MCP Socket: agent session"
 _SESSIONS_KEEP = 30         # newest JSONL files kept
 _HEARTBEAT_MS = 10000       # instance-registry heartbeat
-_STALE_SECONDS = 25.0       # registry entry older than this = dead instance
+_STALE_SECONDS = 30.0       # registry entry older than this = dead instance
 
 _server = None              # MCPSocketServer
 _thread: Optional[threading.Thread] = None
@@ -316,35 +329,42 @@ def _prune_sessions(keep: int) -> None:
             pass
 
 
-def _record(command: dict, response: dict, replay: bool = False) -> None:
+_RECORD_LOCK = threading.Lock()   # replies are recorded from writer threads
+
+
+def _record(command: dict, response: dict, replay: bool = False,
+            reply_delivered: bool = True) -> None:
     ctype = command.get("type")
     if not isinstance(ctype, str) or ctype in _RECORD_SKIP:
         return
     now = time.time()
-    st = _record_state
-    if st["file"] is None or (now - st["last_ts"]) > _SESSION_GAP:
-        os.makedirs(_sessions_dir(), exist_ok=True)
-        _prune_sessions(_SESSIONS_KEEP)
-        base = os.path.join(_sessions_dir(),
-                            "session_%s.jsonl" % time.strftime("%Y%m%d_%H%M%S"))
-        path, n = base, 1
-        while os.path.exists(path):     # same-second collision guard
-            n += 1
-            path = base.replace(".jsonl", "_%d.jsonl" % n)
-        st["file"] = path
-    st["last_ts"] = now
-    entry = {"ts": time.strftime("%H:%M:%S"), "type": ctype,
-             "params": command.get("params") or {},
-             "status": response.get("status")}
-    if response.get("status") != "success":
-        entry["error"] = response.get("message", "")
-    if replay:
-        entry["replay"] = True
-    try:
-        with open(st["file"], "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except OSError as exc:
-        print("%s session log write failed: %s" % (_TAG, exc))
+    with _RECORD_LOCK:
+        st = _record_state
+        if st["file"] is None or (now - st["last_ts"]) > _SESSION_GAP:
+            os.makedirs(_sessions_dir(), exist_ok=True)
+            _prune_sessions(_SESSIONS_KEEP)
+            base = os.path.join(_sessions_dir(),
+                                "session_%s.jsonl" % time.strftime("%Y%m%d_%H%M%S"))
+            path, n = base, 1
+            while os.path.exists(path):     # same-second collision guard
+                n += 1
+                path = base.replace(".jsonl", "_%d.jsonl" % n)
+            st["file"] = path
+        st["last_ts"] = now
+        entry = {"ts": time.strftime("%H:%M:%S"), "type": ctype,
+                 "params": command.get("params") or {},
+                 "status": response.get("status")}
+        if response.get("status") != "success":
+            entry["error"] = response.get("message", "")
+        if replay:
+            entry["replay"] = True
+        if not reply_delivered:
+            entry["reply_delivered"] = False
+        try:
+            with open(st["file"], "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError as exc:
+            print("%s session log write failed: %s" % (_TAG, exc))
 
 
 def _last_session_file() -> Optional[str]:
@@ -525,9 +545,24 @@ def _h_clear_console_log(params: dict) -> str:
     return "console log cleared"
 
 
+class CodeExecutionError(RuntimeError):
+    """User-code failure that keeps its captured output for the client."""
+
+    def __init__(self, message: str, stdout: str = "", stderr: str = "",
+                 traceback_text: str = "") -> None:
+        super().__init__(message)
+        self.mcp_stdout = stdout
+        self.mcp_stderr = stderr
+        self.mcp_traceback = traceback_text
+
+
 def _h_execute_maya_code(params: dict) -> dict:
-    """eval→exec with cmds/om/mel/omui preinjected; print is the primary
-    channel, an optional ``result`` variable is returned JSON-safely.
+    """Run Python inside Maya with cmds/om/mel/omui preinjected.
+
+    Behaves like a REPL: the trailing expression's value comes back as
+    ``value`` (repr) and ``returned`` (JSON-safe); stdout and stderr are
+    captured. A failure raises CodeExecutionError with the traceback, so the
+    client sees what broke instead of a bare ``error: true`` flag.
 
     Note: the preinjected ``mel`` IS maya.mel.eval — call ``mel("cmd;")``,
     not ``mel.eval(...)``.
@@ -551,44 +586,59 @@ def _h_execute_maya_code(params: dict) -> dict:
         "mutils": mutils,
     }
     ret = None
+    has_value = False
 
-    # eval-then-exec mirrors the old bridge; exec fills ``result`` if the
-    # snippet sets it.
     def _run_full():
-        nonlocal ret
-        try:
-            ret = eval(compile(code, "<mcp_socket>", "eval"), namespace)
-            return
-        except SyntaxError:
-            pass
-        exec(compile(code, "<mcp_socket>", "exec"), namespace)
-        ret = namespace.get("result")
+        nonlocal ret, has_value
+        tree = ast.parse(code, "<mcp_socket>", "exec")
+        last_expr = None
+        if tree.body and isinstance(tree.body[-1], ast.Expr):
+            last_expr = ast.Expression(tree.body.pop().value)
+            ast.fix_missing_locations(last_expr)
+        exec(compile(tree, "<mcp_socket>", "exec"), namespace)
+        if last_expr is not None:
+            ret = eval(compile(last_expr, "<mcp_socket>", "eval"), namespace)
+            has_value = True
+        else:
+            ret = namespace.get("result")
+            has_value = ret is not None
 
     if undo_chunk:
         _open_session_chunk_if_gap(time.monotonic())
     else:
         _close_session_chunk("undo_chunk=false request")
+    failure = None
     try:
         import contextlib
         with contextlib.redirect_stdout(out_buf), \
              contextlib.redirect_stderr(err_buf):
             _run_full()
-        error_text = ""
-    except Exception:  # noqa: BLE001 — traceback is the result
-        error_text = traceback.format_exc()
-        err_buf.write(error_text)
+    except Exception as exc:  # noqa: BLE001 — reported to the client
+        failure = exc
+    finally:
+        _undo_session["last_exec"] = time.monotonic()
+        _arm_watchdog()
+        _log_append("stdout", out_buf.getvalue())
+        _log_append("stderr", err_buf.getvalue())
 
-    _undo_session["last_exec"] = time.monotonic()
-    _arm_watchdog()
+    if failure is not None:
+        raise CodeExecutionError(
+            str(failure) or type(failure).__name__,
+            stdout=out_buf.getvalue(), stderr=err_buf.getvalue(),
+            traceback_text="".join(traceback.format_exception(
+                type(failure), failure, failure.__traceback__)),
+        ) from failure
 
-    _log_append("stdout", out_buf.getvalue())
-    _log_append("stderr", err_buf.getvalue())
-
+    try:
+        value_repr = repr(ret) if has_value else None
+    except Exception:  # noqa: BLE001 — exotic objects may fail repr
+        value_repr = None
     return {
         "returned": _jsonify(ret),
         "stdout": out_buf.getvalue(),
         "stderr": err_buf.getvalue(),
-        "error": bool(error_text),
+        "error": False,
+        "value": value_repr,
     }
 
 
@@ -833,21 +883,82 @@ COMMANDS = {
 
 # ── TCP server ────────────────────────────────────────────────────────────
 
-def _try_parse(buffer: bytes):
-    """(command, consumed) or (None, 0) — longest JSON prefix wins."""
-    try:
-        return json.loads(buffer.decode("utf-8")), len(buffer)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        pass
-    for i in range(1, len(buffer)):
-        try:
-            return json.loads(buffer[:i].decode("utf-8")), i
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            continue
-    return None, 0
+_TRACEBACK_TAIL_LINES = 30
 
 
-def _execute_command(command: dict, replay: bool = False) -> dict:
+def _error_response(exc: BaseException) -> dict:
+    """Protocol error payload: message, short traceback and captured stderr."""
+    tb = getattr(exc, "mcp_traceback", None) or "".join(
+        traceback.format_exception(type(exc), exc, exc.__traceback__))
+    response = {
+        "status": "error",
+        "message": str(exc) or type(exc).__name__,
+        "traceback": "\n".join(tb.splitlines()[-_TRACEBACK_TAIL_LINES:]),
+    }
+    stderr = getattr(exc, "mcp_stderr", "")
+    if stderr:
+        response["stderr"] = stderr
+    return response
+
+
+class _DocFramer:
+    """Incremental JSON document boundary scanner (no length prefix on wire).
+
+    Linear over the bytes received once, unlike the old parser that re-ran
+    json.loads on every prefix.
+    """
+
+    __slots__ = ("i", "depth", "in_string", "escaped", "started")
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.i = 0
+        self.depth = 0
+        self.in_string = False
+        self.escaped = False
+        self.started = False
+
+    def scan(self, buf: bytes) -> int:
+        """Index just past the first complete document, -1 if incomplete,
+        -2 if the buffer does not start with a JSON object/array."""
+        i = self.i
+        n = len(buf)
+        while i < n:
+            c = buf[i]
+            if not self.started:
+                if c in (0x20, 0x09, 0x0D, 0x0A):
+                    i += 1
+                    continue
+                if c not in (0x7B, 0x5B):
+                    self.i = n
+                    return -2
+                self.started = True
+                self.depth = 0
+            if self.in_string:
+                if self.escaped:
+                    self.escaped = False
+                elif c == 0x5C:
+                    self.escaped = True
+                elif c == 0x22:
+                    self.in_string = False
+            elif c == 0x22:
+                self.in_string = True
+            elif c in (0x7B, 0x5B):
+                self.depth += 1
+            elif c in (0x7D, 0x5D):
+                self.depth -= 1
+                if self.depth == 0:
+                    self.i = i + 1
+                    return i + 1
+            i += 1
+        self.i = n
+        return -1
+
+
+def _execute_command(command: dict, replay: bool = False,
+                     record: bool = True) -> dict:
     cmd_type = command.get("type")
     params = command.get("params") or {}
     if not isinstance(cmd_type, str):
@@ -857,19 +968,96 @@ def _execute_command(command: dict, replay: bool = False) -> dict:
         return {"status": "error",
                 "message": "Unknown command type: %r. Known: %s"
                            % (cmd_type, sorted(COMMANDS))}
+    # Bind before calling: a TypeError raised *inside* a handler is an
+    # execution error, not a bad request.
+    if isinstance(params, dict):
+        try:
+            inspect.signature(handler).bind(params)
+        except TypeError as exc:
+            return {"status": "error",
+                    "message": "Bad params for %r: %s" % (cmd_type, exc)}
+        except (ValueError, AttributeError):
+            pass
     started = time.monotonic()
     try:
         result = handler(params) if isinstance(params, dict) else handler()
-    except TypeError as exc:
-        return {"status": "error",
-                "message": "Bad params for %r: %s" % (cmd_type, exc)}
-    except Exception as exc:  # noqa: BLE001 — surface as protocol error
-        return {"status": "error", "message": "%s: %s" % (type(exc).__name__, exc)}
+    except Exception as exc:  # noqa: BLE001 — protocol error, not a crash
+        response = _error_response(exc)
+        if record:
+            _record(command, response, replay)
+        return response
     elapsed = time.monotonic() - started
     if elapsed > _HANDLER_WARN_SECONDS:
         print("%s slow command %r: %.1fs" % (_TAG, cmd_type, elapsed))
-    _record(command, {"status": "success"}, replay)
+    if record:
+        _record(command, {"status": "success"}, replay)
     return {"status": "success", "result": result}
+
+
+class _ClientConnection:
+    """One accepted socket: reader thread (recv) + writer thread (sendall).
+
+    Replies are produced on Maya's main thread and queued here, so a slow or
+    dead client can never block the UI; the session log is written only after
+    the reply was actually sent.
+    """
+
+    def __init__(self, sock: socket.socket) -> None:
+        self.sock = sock
+        self.replies: "queue.Queue" = queue.Queue()
+        self._lock = threading.Lock()
+        self._pending = 0
+        self._drained = threading.Event()
+        self._drained.set()
+        self.writer = threading.Thread(target=self._write_loop, daemon=True)
+
+    def start(self) -> None:
+        self.writer.start()
+
+    @property
+    def pending(self) -> int:
+        with self._lock:
+            return self._pending
+
+    def expect_reply(self) -> None:
+        with self._lock:
+            self._pending += 1
+            self._drained.clear()
+
+    def deliver(self, response: dict, meta: dict) -> None:
+        self.replies.put((response, meta))
+
+    def wait_drained(self, timeout: float) -> bool:
+        return self._drained.wait(timeout)
+
+    def close(self) -> None:
+        self.replies.put(None)
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def _write_loop(self) -> None:
+        while True:
+            item = self.replies.get()
+            if item is None:
+                return
+            response, meta = item
+            delivered = False
+            try:
+                self.sock.settimeout(_SEND_TIMEOUT)
+                self.sock.sendall(json.dumps(response).encode("utf-8"))
+                delivered = True
+            except OSError as exc:
+                print("%s reply not delivered: %s" % (_TAG, exc))
+            finally:
+                with self._lock:
+                    self._pending = max(0, self._pending - 1)
+                    if self._pending == 0:
+                        self._drained.set()
+                if meta.get("command"):
+                    _record(meta["command"], meta["response"],
+                            reply_delivered=delivered)
 
 
 class MCPSocketServer:
@@ -884,6 +1072,10 @@ class MCPSocketServer:
         self._active_clients = 0
         self._total_commands = 0
         self._lock = threading.Lock()
+        # Live connections: stop() closes their sockets so reader/writer
+        # threads cannot outlive an add-on reload.
+        self._connections: set = set()
+        self._connections_lock = threading.Lock()
 
     def start(self) -> bool:
         last_error: Optional[OSError] = None
@@ -920,12 +1112,21 @@ class MCPSocketServer:
             except OSError:
                 pass
             self.socket = None
+        # Close live connections too: their reader/writer threads must not
+        # survive a reload holding an old socket.
+        with self._connections_lock:
+            connections = list(self._connections)
+        for conn in connections:
+            conn.close()
         print("%s server stopped" % _TAG)
 
     def accept_loop(self) -> None:
+        sock = self.socket
+        if sock is None:
+            return
         while self.running:
             try:
-                client, address = self.socket.accept()
+                client, address = sock.accept()
             except socket.timeout:
                 continue
             except OSError:
@@ -939,58 +1140,93 @@ class MCPSocketServer:
                              daemon=True).start()
 
     def _client_loop(self, client: socket.socket) -> None:
+        # The idle timeout only applies between commands: while one runs the
+        # loop re-arms it, so a long bake/export keeps its socket.
         client.settimeout(_CLIENT_IDLE_TIMEOUT)
+        conn = _ClientConnection(client)
+        conn.start()
+        with self._connections_lock:
+            self._connections.add(conn)
         buffer = b""
+        framer = _DocFramer()
         try:
             while self.running:
                 try:
                     data = client.recv(_RECV_CHUNK)
                 except socket.timeout:
+                    if conn.pending:
+                        continue  # command still running — not a zombie
                     print("%s client idle, closing" % _TAG)
                     break
                 if not data:
+                    if conn.pending:
+                        conn.wait_drained(_DRAIN_WAIT_SECONDS)
                     break
                 buffer += data
-                command, consumed = _try_parse(buffer)
-                if command is None:
-                    continue
-                buffer = buffer[consumed:]
-                with self._lock:
-                    self._total_commands += 1
-                self._dispatch(client, command)
+                if len(buffer) > _MAX_REQUEST_BYTES:
+                    self._reject(conn, "Request too large: over %d bytes. "
+                                       "Split it into several commands."
+                                 % _MAX_REQUEST_BYTES)
+                    break
+                while buffer:
+                    end = framer.scan(buffer)
+                    if end == -1:
+                        break
+                    if end < 0:
+                        self._reject(conn, "Expected a JSON object or array")
+                        return
+                    raw, buffer = buffer[:end], buffer[end:]
+                    framer.reset()
+                    try:
+                        command = json.loads(raw.decode("utf-8"))
+                    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                        self._reject(conn, "Malformed JSON: %s" % exc)
+                        return
+                    if not isinstance(command, dict):
+                        self._reject(conn, "Command must be a JSON object")
+                        return
+                    with self._lock:
+                        self._total_commands += 1
+                    conn.expect_reply()
+                    self._dispatch(conn, command)
         except (ConnectionError, OSError) as exc:
             print("%s connection error: %s" % (_TAG, exc))
+        except Exception as exc:  # noqa: BLE001 — never die silently
+            print("%s client thread crashed: %s" % (_TAG, exc))
+            traceback.print_exc()
         finally:
+            with self._connections_lock:
+                self._connections.discard(conn)
             with self._lock:
                 self._active_clients = max(0, self._active_clients - 1)
-            try:
-                client.close()
-            except OSError:
-                pass
+            conn.close()
+            if conn.writer.is_alive() and conn.writer is not threading.current_thread():
+                conn.writer.join(timeout=2.0)
 
-    def _dispatch(self, client: socket.socket, command: dict) -> None:
-        """Run the command on Maya's main thread, reply on the client socket."""
+    def _reject(self, conn: _ClientConnection, message: str) -> None:
+        """Answer an unusable request with one clear error, then drop it."""
+        conn.expect_reply()
+        conn.deliver({"status": "error", "message": message},
+                     {"command": None, "response": {"status": "error"}})
+        conn.wait_drained(_SEND_TIMEOUT + 1.0)
+
+    def _dispatch(self, conn: _ClientConnection, command: dict) -> None:
+        """Run the command on Maya's main thread and queue the reply."""
         def runner():
             try:
-                response = _execute_command(command)
+                response = _execute_command(command, record=False)
             except Exception as exc:  # noqa: BLE001 — main-thread marshalling
                 response = {"status": "error",
                             "message": "main thread: %s" % exc}
-            try:
-                client.sendall(json.dumps(response).encode("utf-8"))
-            except OSError:
-                print("%s failed to send reply — client gone" % _TAG)
+            conn.deliver(response, {"command": command, "response": response})
+            return response
 
         try:
             mutils.executeInMainThreadWithResult(runner)
         except Exception as exc:  # noqa: BLE001 — Maya busy/shutting down
-            try:
-                client.sendall(json.dumps(
-                    {"status": "error",
-                     "message": "could not reach main thread: %s" % exc}
-                ).encode("utf-8"))
-            except OSError:
-                pass
+            response = {"status": "error",
+                        "message": "could not reach main thread: %s" % exc}
+            conn.deliver(response, {"command": command, "response": response})
 
 
 # ── UI: window + shelf button (Blender-panel parity) ─────────────────────
